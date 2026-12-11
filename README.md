@@ -14,6 +14,7 @@ separately; this repository is the implementation that enforces it.
 .github/
   actions/
     unstable-version/action.yml   # <base>-unstable.<YYYYMMDD>.<short-sha>
+    code-changed/action.yml       # 'code' output: false for documentation-only changes
   workflows/
     publish.yml                   # reusable: stable + unstable GitHub releases
     release-please.yml            # reusable: version bumps, changelog, tags
@@ -165,3 +166,36 @@ jobs:
 
 Then require the `pr-title` check in the `main` branch protection rules. An
 agent (or human) that opens a PR titled `Update stuff` can no longer merge it.
+
+### 5. Skip CI for documentation-only changes
+
+Gate CI and unstable builds on code changes, so pushes and pull requests that
+touch only `docs/**` or root-level `*.md` skip them. Put this job first, then
+gate each entry job on it. Jobs that need a gated job skip with it. Tag pushes
+and manual runs always run.
+
+```yaml
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.gate.outputs.code }}
+    steps:
+      - id: gate
+        uses: loopthread/workflows/.github/actions/code-changed@main
+
+  web:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # ...
+```
+
+Required checks need an aggregate job. A skipped matrix job reports under its
+base name, so a required check named per matrix entry never reports on a
+docs-only change. Add a `ci` job that needs every CI job, runs with
+`if: always()`, and fails only on `failure` or `cancelled`, and make `ci` the
+required check.
