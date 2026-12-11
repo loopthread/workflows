@@ -1,0 +1,233 @@
+name: Publish release
+
+# Reusable release publisher shared by every Loopthread project.
+#
+# Stable releases are immutable; the moving `unstable` prerelease is replaced
+# on every build. Every release gets a manifest.json with asset hashes.
+#
+# Caller requirements:
+#   - grant `contents: write` to the calling job
+#   - build artifacts and upload them with actions/upload-artifact
+#   - pass the version that was stamped into the build
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Application name recorded in manifest.json
+        required: true
+        type: string
+      channel:
+        description: Release channel, stable or unstable
+        required: true
+        type: string
+      version:
+        description: Version without the leading v
+        required: true
+        type: string
+      tag:
+        description: Release tag (defaults to v<version> for stable, unstable for unstable)
+        required: false
+        type: string
+        default: ""
+      artifact-pattern:
+        description: Artifact name pattern to download
+        required: false
+        type: string
+        default: "release-*"
+      artifact-path:
+        description: Directory to download artifacts into
+        required: false
+        type: string
+        default: dist
+      notes-file:
+        description: Optional Markdown release notes file (stable only)
+        required: false
+        type: string
+        default: ""
+      generate-notes:
+        description: Generate release notes from commits (stable only)
+        required: false
+        type: boolean
+        default: true
+      replace-existing:
+        description: Replace an existing release (always true for unstable)
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: Published version
+        value: ${{ jobs.publish.outputs.version }}
+      tag:
+        description: Published tag
+        value: ${{ jobs.publish.outputs.tag }}
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate version and tag
+        id: meta
+        shell: bash
+        env:
+          APP: ${{ inputs.app }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION_INPUT: ${{ inputs.version }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          version="${VERSION_INPUT#v}"
+          python3 - "$APP" "$CHANNEL" "$version" <<'PY'
+          import re
+          import sys
+
+          app, channel, version = sys.argv[1:4]
+          if not app:
+              sys.exit("::error::app must not be empty")
+          if channel not in ("stable", "unstable"):
+              sys.exit(f"::error::unknown channel {channel!r}")
+          semver = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
+          )
+          match = semver.match(version)
+          if not match:
+              sys.exit(f"::error::version {version!r} is not SemVer")
+          prerelease = match.group(4) or ""
+          if channel == "stable" and prerelease:
+              sys.exit("::error::stable releases must not be prereleases")
+          if channel == "unstable" and not prerelease.startswith("unstable."):
+              sys.exit("::error::unstable versions must look like <base>-unstable.<date>.<sha>")
+          print(f"validated {app} {channel} {version}")
+          PY
+          if [[ "$CHANNEL" == "stable" ]]; then
+            tag="${TAG_INPUT:-v$version}"
+            if [[ "$tag" != "v$version" ]]; then
+              echo "::error::stable tag $tag does not match version $version"
+              exit 1
+            fi
+          else
+            tag="${TAG_INPUT:-unstable}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: ${{ inputs.artifact-path }}
+          merge-multiple: true
+
+      - name: Write manifest.json
+        shell: bash
+        env:
+          APP: ${{ inputs.app }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        run: |
+          python3 - "$APP" "$VERSION" "$CHANNEL" "$TAG" "$GITHUB_SHA" "$ARTIFACT_PATH" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          app, version, channel, tag, commit, root = sys.argv[1:7]
+          root = pathlib.Path(root)
+          assets = []
+          for path in sorted(root.rglob("*")):
+              if not path.is_file() or path.name == "manifest.json":
+                  continue
+              assets.append(
+                  {
+                      "name": path.name,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                      "size": path.stat().st_size,
+                  }
+              )
+          if not assets:
+              sys.exit("::error::no release assets were downloaded")
+          manifest = {
+              "schemaVersion": 1,
+              "app": app,
+              "version": version,
+              "channel": channel,
+              "tag": tag,
+              "commit": commit,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc)
+              .isoformat(timespec="seconds")
+              .replace("+00:00", "Z"),
+              "assets": assets,
+          }
+          text = json.dumps(manifest, indent=2) + "\n"
+          (root / "manifest.json").write_text(text)
+          print(text)
+          PY
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ inputs.channel }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+          NOTES_FILE: ${{ inputs.notes-file }}
+          GENERATE_NOTES: ${{ inputs.generate-notes }}
+          REPLACE_EXISTING: ${{ inputs.replace-existing }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$CHANNEL" == "unstable" || "$REPLACE_EXISTING" == "true" ]]; then
+              gh release delete "$TAG" --yes --cleanup-tag
+            else
+              existing="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+              if [[ "$existing" != "0" ]]; then
+                echo "::error::release $TAG already has assets; refusing to overwrite a published version"
+                exit 1
+              fi
+              echo "attaching assets to the existing release $TAG"
+              gh release upload "$TAG" "$ARTIFACT_PATH"/* --repo "$GH_REPO"
+              exit 0
+            fi
+          fi
+
+          args=()
+          if [[ "$CHANNEL" == "unstable" ]]; then
+            args+=(--title "v$VERSION")
+            args+=(--prerelease --latest=false)
+            args+=(--notes "Automatic build of \`main\` at \`$GITHUB_SHA\` (v$VERSION). These builds pass CI but are not release-tested.")
+            args+=(--target "$GITHUB_SHA")
+          else
+            args+=(--title "$TAG")
+            git fetch --tags --force
+            if [[ "$(git rev-parse "$TAG^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "::error::tag $TAG does not point at the checked-out commit"
+              exit 1
+            fi
+            args+=(--verify-tag)
+            if [[ "$GENERATE_NOTES" == "true" ]]; then
+              args+=(--generate-notes)
+            fi
+            if [[ -n "$NOTES_FILE" ]]; then
+              args+=(--notes-file "$NOTES_FILE")
+            fi
+          fi
+
+          gh release create "$TAG" "$ARTIFACT_PATH"/* "${args[@]}"

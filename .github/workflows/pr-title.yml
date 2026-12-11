@@ -1,0 +1,61 @@
+name: PR title
+
+# Reusable Conventional Commits check for pull request titles.
+#
+# Squash merges use the PR title as the commit message, and release-please
+# derives the next version from commit messages. A non-conventional title is
+# therefore a release that silently never happens.
+#
+# Caller (in the project repo):
+#
+#   name: PR title
+#   on:
+#     pull_request:
+#       types: [opened, edited, synchronize, reopened]
+#   permissions:
+#     pull-requests: read
+#   jobs:
+#     pr-title:
+#       uses: loopthread/workflows/.github/workflows/pr-title.yml@main
+#
+# Then require the `pr-title` check in the main branch protection rules.
+
+on:
+  workflow_call:
+    inputs:
+      types:
+        description: Allowed Conventional Commit types, one per line
+        required: false
+        type: string
+        default: |
+          feat
+          fix
+          perf
+          refactor
+          docs
+          test
+          build
+          ci
+          chore
+          style
+          revert
+      require-scope:
+        description: Require a scope in the title
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          types: ${{ inputs.types }}
+          requireScope: ${{ inputs.require-scope }}

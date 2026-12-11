@@ -1,0 +1,34 @@
+name: Unstable version
+description: Compute the stamped unstable version for the current commit.
+
+# Produces <base>-unstable.<YYYYMMDD>.<short-sha>. Feed the output to the build
+# (so the binary embeds it) and to the shared publish workflow.
+
+inputs:
+  base-version:
+    description: Base SemVer version (MAJOR.MINOR.PATCH, prerelease/build parts ignored)
+    required: true
+
+outputs:
+  version:
+    description: Stamped unstable version, without a leading v
+    value: ${{ steps.version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      env:
+        BASE_VERSION: ${{ inputs.base-version }}
+      run: |
+        base="${BASE_VERSION#v}"
+        base="${base%%-*}"
+        base="${base%%+*}"
+        if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::base-version must be MAJOR.MINOR.PATCH, got '$BASE_VERSION'"
+          exit 1
+        fi
+        version="${base}-unstable.$(date -u +%Y%m%d).${GITHUB_SHA::7}"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "Unstable version: $version"

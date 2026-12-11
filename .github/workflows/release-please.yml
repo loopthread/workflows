@@ -1,0 +1,79 @@
+name: Release please
+
+# Reusable release-please wrapper.
+#
+# release-please opens/updates a release PR that bumps every configured
+# manifest and changelog. Merging that PR is NOT a release: it only lands
+# the version bump on main. A stable release publishes only when a
+# maintainer pushes the vX.Y.Z tag manually (or asks an agent to), which
+# triggers the project's release workflow; the shared release publisher then
+# creates the GitHub release and attaches the built artifacts.
+#
+# Release creation and tagging are skipped in release-please itself
+# (skip-github-release): its repos.createRelease call is rejected for
+# fine-grained tokens ("Resource not accessible by personal access token")
+# even though the same token can create releases and refs via the REST API
+# directly, and automatic tagging removed the manual sign-off step.
+#
+# Because tagging is skipped, release-please leaves `autorelease: pending`
+# on merged release PRs. Every later run then aborts with "There are
+# untagged, merged release PRs outstanding". The workflow clears that label
+# before each run (the sign-off tag is pushed separately).
+#
+# Pass a PAT or GitHub App token when you want CI to run on the release PR;
+# events created with GITHUB_TOKEN do not trigger workflows.
+
+on:
+  workflow_call:
+    inputs:
+      config-file:
+        description: release-please config file
+        required: false
+        type: string
+        default: release-please-config.json
+      manifest-file:
+        description: release-please manifest file
+        required: false
+        type: string
+        default: .release-please-manifest.json
+      target-branch:
+        description: Branch release-please targets
+        required: false
+        type: string
+        default: main
+    secrets:
+      token:
+        description: Token used by release-please (PAT or GitHub App token recommended)
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Clear stale autorelease labels
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Tagging is skipped, so merged release PRs keep
+          # `autorelease: pending` and release-please aborts on them. The
+          # stable tag is pushed as a separate sign-off step, so the label
+          # is safe to clear here.
+          gh pr list --state merged --label "autorelease: pending" --limit 100 \
+            --json number --jq '.[].number' |
+          while read -r pr; do
+            gh pr edit "$pr" --remove-label "autorelease: pending"
+          done
+      - uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.token || github.token }}
+          config-file: ${{ inputs.config-file }}
+          manifest-file: ${{ inputs.manifest-file }}
+          target-branch: ${{ inputs.target-branch }}
+          skip-github-release: true
